@@ -300,6 +300,33 @@ async function lookupOSMPlace(name, lat, lng) {
   } catch { return null; }
 }
 
+// ─── Google Places (via /api/places) ──────────────────────────────────────────
+// Google's terms only allow storing the place ID, so details are fetched live
+// and kept in memory for this session only (never in localStorage or sync).
+const placeDetailsCache = new Map();
+
+function placesLang() {
+  const l = (navigator.language || "en").split("-")[0].toLowerCase();
+  return /^[a-z]{2}$/.test(l) ? l : "en";
+}
+
+async function placesQuery(action, q, bias) {
+  const p = new URLSearchParams({ action, q, lang: placesLang() });
+  if (bias?.lat != null && bias?.lng != null) { p.set("lat", bias.lat); p.set("lng", bias.lng); }
+  const res = await fetch(`/api/places?${p}`);
+  if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `Error ${res.status}`);
+  return (await res.json()).results || [];
+}
+
+async function fetchPlaceDetails(placeId, force = false) {
+  if (!force && placeDetailsCache.has(placeId)) return placeDetailsCache.get(placeId);
+  const res = await fetch(`/api/places?action=details&id=${encodeURIComponent(placeId)}&lang=${placesLang()}`);
+  if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `Error ${res.status}`);
+  const { place } = await res.json();
+  placeDetailsCache.set(placeId, place);
+  return place;
+}
+
 async function compressImage(file) {
   return new Promise(resolve => {
     const reader = new FileReader();
@@ -475,11 +502,11 @@ function freshForm(cuisine = "pizza", initials = "", styleOverride = null) {
   const { criteria } = getStyleCriteria(cuisine, style);
   const scores = {};
   criteria.forEach(c => { scores[c.key] = 7; });
-  return { name:"", location:"", style, dateVisited: new Date().toISOString().split("T")[0], dish:"", priceRange:"€€", scores, notes:"", wouldReturn:"Yes", cuisine, lat:null, lng:null, photo:null, addedBy:initials, phone:"", openingHours:"", reservationUrl:"" };
+  return { name:"", location:"", style, dateVisited: new Date().toISOString().split("T")[0], dish:"", priceRange:"€€", scores, notes:"", wouldReturn:"Yes", cuisine, lat:null, lng:null, photo:null, addedBy:initials, phone:"", openingHours:"", reservationUrl:"", placeId:null };
 }
 
 function freshWishForm(cuisine = "pizza", initials = "") {
-  return { name:"", location:"", style: CUISINE_CONFIGS[cuisine]?.styles[0] || "", notes:"", cuisine, lat:null, lng:null, dateAdded: new Date().toISOString().split("T")[0], addedBy:initials, phone:"", openingHours:"", reservationUrl:"" };
+  return { name:"", location:"", style: CUISINE_CONFIGS[cuisine]?.styles[0] || "", notes:"", cuisine, lat:null, lng:null, dateAdded: new Date().toISOString().split("T")[0], addedBy:initials, phone:"", openingHours:"", reservationUrl:"", placeId:null };
 }
 
 // ─── Small components ─────────────────────────────────────────────────────────
@@ -507,6 +534,221 @@ function ShapeIcon({ shape, size = 12, color = "currentColor" }) {
     pentagon: <svg width={size} height={size} viewBox="0 0 20 20"><polygon points="10,2 18,8 15,18 5,18 2,8" fill={color}/></svg>,
   };
   return svgs[shape] || svgs.circle;
+}
+
+// ─── Google Places UI ─────────────────────────────────────────────────────────
+// Text attribution required wherever Google content is shown without a Google Map
+function GoogleAttribution({ style }) {
+  return <span style={{ fontFamily:"Roboto, Arial, sans-serif", fontSize:11, color:"var(--muted)", letterSpacing:0.2, whiteSpace:"nowrap", ...style }}>Google Maps</span>;
+}
+
+function Stars({ value, size = 12 }) {
+  const full = Math.round(value || 0);
+  return <span style={{ fontSize:size, letterSpacing:1, lineHeight:1 }}>{[1,2,3,4,5].map(i => <span key={i} style={{ color: i <= full ? "#D4A853" : "var(--border)" }}>★</span>)}</span>;
+}
+
+// Name field with Google suggestions; picking one links the entry by place ID
+function PlaceNameInput({ value, placeId, placeholder, bias, onChange, onPick, onUnlink }) {
+  const [results, setResults] = useState([]);
+  const [focused, setFocused] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const reqRef = useRef(0);
+
+  useEffect(() => {
+    const q = (value || "").trim();
+    if (!focused || placeId || q.length < 3) { setResults([]); setLoading(false); return; }
+    const req = ++reqRef.current;
+    setLoading(true);
+    const t = setTimeout(async () => {
+      try {
+        const r = await placesQuery("autocomplete", q, bias);
+        if (req === reqRef.current) setResults(r);
+      } catch { if (req === reqRef.current) setResults([]); }
+      if (req === reqRef.current) setLoading(false);
+    }, 400); // wait until typing pauses, so we don't call Google on every key
+    return () => clearTimeout(t);
+  }, [value, focused, placeId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const open = focused && !placeId && (results.length > 0 || loading);
+  return (
+    <div style={{ position:"relative" }}>
+      <input className="pg-input" placeholder={placeholder} value={value} autoComplete="off"
+        onChange={e => onChange(e.target.value)}
+        onFocus={() => setFocused(true)}
+        onBlur={() => setTimeout(() => setFocused(false), 150)} />
+      {open && (
+        <div style={{ position:"absolute", top:"calc(100% + 4px)", left:0, right:0, zIndex:50, background:"var(--surface)", border:"1px solid var(--border)", borderRadius:10, overflow:"hidden", boxShadow:"0 8px 24px rgba(0,0,0,.35)" }}>
+          {results.map(r => (
+            <button key={r.placeId} onMouseDown={e => e.preventDefault()} onClick={() => { onPick(r); setResults([]); setFocused(false); }}
+              style={{ display:"block", width:"100%", textAlign:"left", background:"none", border:"none", borderBottom:"1px solid var(--border2)", padding:"10px 14px", cursor:"pointer", fontFamily:"'DM Sans', sans-serif" }}>
+              <div style={{ fontSize:14, color:"var(--text)", fontWeight:500 }}>{r.name}</div>
+              {r.address && <div style={{ fontSize:11, color:"var(--dim)", marginTop:2 }}>{r.address}</div>}
+            </button>
+          ))}
+          <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", padding:"6px 14px" }}>
+            <span style={{ fontSize:11, color:"var(--dimmer)" }}>{loading ? "Searching…" : ""}</span>
+            <GoogleAttribution />
+          </div>
+        </div>
+      )}
+      {placeId && (
+        <div style={{ display:"flex", alignItems:"center", gap:8, marginTop:6, fontSize:11 }}>
+          <span style={{ color:"#5B8A5B", fontWeight:600 }}>✓ Linked to Google Maps</span>
+          <button onClick={onUnlink} style={{ background:"none", border:"none", color:"var(--dim)", fontSize:11, cursor:"pointer", textDecoration:"underline", padding:0, fontFamily:"'DM Sans', sans-serif" }}>Unlink</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// Live info from Google for the detail view (phone, hours, rating, reviews)
+function GoogleInfo({ entry, bias, canLink, onLink }) {
+  const [place, setPlace]         = useState(null);
+  const [status, setStatus]       = useState("idle"); // idle | loading | ok | error
+  const [error, setError]         = useState("");
+  const [showHours, setShowHours] = useState(false);
+  const [showAllRev, setShowAllRev] = useState(false);
+  const [openRev, setOpenRev]     = useState({});
+  const [candidates, setCandidates] = useState(null);
+  const [searching, setSearching] = useState(false);
+
+  useEffect(() => {
+    setPlace(null); setShowHours(false); setShowAllRev(false); setOpenRev({}); setCandidates(null);
+    if (!entry.placeId) { setStatus("idle"); return; }
+    let cancelled = false;
+    setStatus("loading");
+    fetchPlaceDetails(entry.placeId)
+      .then(p => { if (!cancelled) { setPlace(p); setStatus("ok"); } })
+      .catch(e => { if (!cancelled) { setError(e.message); setStatus("error"); } });
+    return () => { cancelled = true; };
+  }, [entry.placeId]);
+
+  async function findCandidates() {
+    setSearching(true); setError("");
+    try { setCandidates(await placesQuery("search", [entry.name, entry.location].filter(Boolean).join(" "), bias)); }
+    catch (e) { setError(e.message); setCandidates([]); }
+    setSearching(false);
+  }
+
+  const card  = { marginTop:12, background:"var(--surface)", borderRadius:10, padding:"12px 16px", border:"1px solid var(--border)" };
+  const label = { fontSize:9, letterSpacing:2, color:"var(--dimmer)", textTransform:"uppercase", fontWeight:600 };
+  const pill  = { textDecoration:"none", display:"inline-flex", alignItems:"center", gap:5, background:"var(--bg)", border:"1px solid var(--border)", borderRadius:8, padding:"6px 12px", fontSize:12, color:"var(--text)", fontWeight:500, cursor:"pointer", fontFamily:"'DM Sans', sans-serif" };
+
+  // ── Not linked yet ──
+  if (!entry.placeId) {
+    if (!canLink) return null;
+    return (
+      <div style={card}>
+        <div style={{ ...label, marginBottom:8 }}>Info da Google</div>
+        {candidates === null ? (
+          <button onClick={findCandidates} disabled={searching} style={{ ...pill, color:"#4285F4" }}>
+            {searching ? "Searching…" : "🔗 Link to Google Maps"}
+          </button>
+        ) : (
+          <>
+            <div style={{ fontSize:12, color:"var(--muted)", marginBottom:8 }}>{candidates.length ? "Which one is it?" : (error || "No matches found on Google Maps.")}</div>
+            {candidates.map(c => (
+              <button key={c.placeId} onClick={() => onLink(c.placeId)} style={{ display:"block", width:"100%", textAlign:"left", background:"var(--bg)", border:"1px solid var(--border)", borderRadius:8, padding:"9px 12px", marginBottom:6, cursor:"pointer", fontFamily:"'DM Sans', sans-serif" }}>
+                <div style={{ fontSize:13, color:"var(--text)", fontWeight:500 }}>{c.name}</div>
+                <div style={{ fontSize:11, color:"var(--dim)", marginTop:2 }}>{c.address}</div>
+              </button>
+            ))}
+            <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginTop:4 }}>
+              <button onClick={() => setCandidates(null)} style={{ background:"none", border:"none", color:"var(--dim)", fontSize:12, cursor:"pointer", padding:0, fontFamily:"'DM Sans', sans-serif" }}>Cancel</button>
+              {candidates.length > 0 && <GoogleAttribution />}
+            </div>
+          </>
+        )}
+      </div>
+    );
+  }
+
+  // ── Linked ──
+  if (status === "loading") return <div style={card}><div style={label}>Info da Google</div><div style={{ fontSize:12, color:"var(--dim)", marginTop:8 }}>Loading…</div></div>;
+  if (status === "error" || !place) return (
+    <div style={card}>
+      <div style={label}>Info da Google</div>
+      <div style={{ fontSize:12, color:"#C47070", marginTop:8 }}>Couldn't load Google info{error ? `: ${error}` : ""}.</div>
+      {canLink && <button onClick={() => onLink(null)} style={{ background:"none", border:"none", color:"var(--dim)", fontSize:11, cursor:"pointer", textDecoration:"underline", padding:0, marginTop:6, fontFamily:"'DM Sans', sans-serif" }}>Unlink</button>}
+    </div>
+  );
+
+  const todayIdx  = (new Date().getDay() + 6) % 7; // Google lists Monday first
+  const todayLine = place.weekdayHours[todayIdx];
+  const closedFor = place.businessStatus === "CLOSED_PERMANENTLY" ? "Permanently closed" : place.businessStatus === "CLOSED_TEMPORARILY" ? "Temporarily closed" : null;
+  const reviews   = showAllRev ? place.reviews : place.reviews.slice(0, 2);
+
+  return (
+    <div style={card}>
+      <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:10 }}>
+        <div style={label}>Info da Google</div>
+        {closedFor
+          ? <span style={{ fontSize:11, color:"#8B4040", fontWeight:600 }}>● {closedFor}</span>
+          : place.openNow === true  ? <span style={{ fontSize:11, color:"#5B8A5B", fontWeight:600 }}>● Open now</span>
+          : place.openNow === false ? <span style={{ fontSize:11, color:"#8B4040", fontWeight:600 }}>● Closed now</span> : null}
+      </div>
+
+      {place.rating != null && (
+        <div style={{ display:"flex", alignItems:"center", gap:8, marginBottom:10 }}>
+          <span style={{ fontFamily:"'Playfair Display', serif", fontSize:22, fontWeight:700, color:"var(--text)", lineHeight:1 }}>{place.rating.toFixed(1)}</span>
+          <Stars value={place.rating} size={14} />
+          <span style={{ fontSize:12, color:"var(--dim)" }}>({place.ratingCount.toLocaleString()})</span>
+        </div>
+      )}
+
+      {place.weekdayHours.length > 0 && (
+        <div style={{ marginBottom:10 }}>
+          <button onClick={() => setShowHours(s => !s)} style={{ background:"none", border:"none", padding:0, cursor:"pointer", fontFamily:"'DM Sans', sans-serif", fontSize:12, color:"var(--muted)", textAlign:"left" }}>
+            🕐 {todayLine || "Opening hours"} <span style={{ color:"var(--dim)" }}>{showHours ? "▴" : "▾"}</span>
+          </button>
+          {showHours && (
+            <div style={{ marginTop:6, paddingLeft:20 }}>
+              {place.weekdayHours.map((h, i) => <div key={i} style={{ fontSize:12, lineHeight:1.8, color: i === todayIdx ? "var(--text)" : "var(--muted)", fontWeight: i === todayIdx ? 600 : 400 }}>{h}</div>)}
+            </div>
+          )}
+        </div>
+      )}
+
+      <div style={{ display:"flex", gap:8, flexWrap:"wrap", marginBottom: place.reviews.length ? 14 : 4 }}>
+        {place.phone && <a href={`tel:${(place.phoneIntl || place.phone).replace(/\s/g, "")}`} style={pill}>📞 {place.phone}</a>}
+        {place.website && <a href={place.website} target="_blank" rel="noopener noreferrer" style={pill}>🌐 Website</a>}
+        {place.mapsUrl && <a href={place.mapsUrl} target="_blank" rel="noopener noreferrer" style={{ ...pill, color:"#4285F4" }}>Open in Google Maps ↗</a>}
+      </div>
+
+      {place.reviews.length > 0 && (
+        <div>
+          <div style={{ ...label, marginBottom:8 }}>Reviews</div>
+          {reviews.map((r, i) => (
+            <div key={i} style={{ padding:"10px 0", borderTop:"1px solid var(--border2)" }}>
+              <div style={{ display:"flex", alignItems:"center", gap:8, marginBottom:4 }}>
+                {r.authorPhoto && <img src={r.authorPhoto} alt="" referrerPolicy="no-referrer" style={{ width:20, height:20, borderRadius:"50%" }} />}
+                {r.authorUrl
+                  ? <a href={r.authorUrl} target="_blank" rel="noopener noreferrer" style={{ fontSize:12, color:"var(--text)", fontWeight:600, textDecoration:"none" }}>{r.authorName}</a>
+                  : <span style={{ fontSize:12, color:"var(--text)", fontWeight:600 }}>{r.authorName}</span>}
+                <span style={{ marginLeft:"auto", fontSize:10, color:"var(--dim)", whiteSpace:"nowrap" }}>{r.when}</span>
+              </div>
+              {r.rating != null && <Stars value={r.rating} size={11} />}
+              {r.text && (
+                <div onClick={() => setOpenRev(o => ({ ...o, [i]: !o[i] }))} style={{ fontSize:12, color:"var(--muted)", lineHeight:1.6, marginTop:4, cursor:"pointer", ...(openRev[i] ? {} : { display:"-webkit-box", WebkitLineClamp:4, WebkitBoxOrient:"vertical", overflow:"hidden" }) }}>{r.text}</div>
+              )}
+            </div>
+          ))}
+          {place.reviews.length > 2 && (
+            <button onClick={() => setShowAllRev(s => !s)} style={{ background:"none", border:"none", color:"#C4622D", fontSize:12, cursor:"pointer", padding:"4px 0", fontFamily:"'DM Sans', sans-serif", fontWeight:600 }}>
+              {showAllRev ? "Show fewer" : `Show all ${place.reviews.length} reviews`}
+            </button>
+          )}
+        </div>
+      )}
+
+      <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center", marginTop:10 }}>
+        {canLink
+          ? <button onClick={() => onLink(null)} style={{ background:"none", border:"none", color:"var(--dimmer)", fontSize:11, cursor:"pointer", textDecoration:"underline", padding:0, fontFamily:"'DM Sans', sans-serif" }}>Wrong place? Unlink</button>
+          : <span />}
+        <GoogleAttribution />
+      </div>
+    </div>
+  );
 }
 
 // ─── Bottom Nav ───────────────────────────────────────────────────────────────
@@ -1091,7 +1333,7 @@ export default function App() {
     const { criteria } = getStyleCriteria(cuisine, style0);
     const scores = {};
     criteria.forEach(c => { scores[c.key] = 7; });
-    setForm({ name:item.name, location:item.location||"", style:style0, dateVisited:new Date().toISOString().split("T")[0], dish:"", priceRange:"€€", scores, notes:item.notes||"", wouldReturn:"Yes", cuisine, lat:item.lat||null, lng:item.lng||null, photo:null, addedBy:userInitials });
+    setForm({ name:item.name, location:item.location||"", style:style0, dateVisited:new Date().toISOString().split("T")[0], dish:"", priceRange:"€€", scores, notes:item.notes||"", wouldReturn:"Yes", cuisine, lat:item.lat||null, lng:item.lng||null, photo:null, addedBy:userInitials, placeId:item.placeId||null });
     setEditingId(null); setView("add");
     const newDel = new Set([...deletedIdsRef.current, item.id]);
     setDeletedIds(newDel);
@@ -1127,6 +1369,12 @@ export default function App() {
   }
 
   function handleInitials(val) { setUserInitials(val); localStorage.setItem(INITIALS_KEY, val); }
+
+  // Link (or unlink with null) an existing entry to a Google place
+  function linkPlace(entryId, placeId) {
+    const next = entries.map(e => e.id === entryId ? { ...e, placeId: placeId || null, updatedAt: Date.now() } : e);
+    setEntries(next); persist(next, syncId);
+  }
 
   async function handleJoin(uuid, isViewOnly) {
     const cloud = await pullFromCloud(uuid);
@@ -1214,6 +1462,11 @@ export default function App() {
   const previewTier     = getTier(previewScore);
   const syncDot         = { idle:"var(--dimmer)", syncing:"#C4622D", ok:"#5B8A5B", error:"#8B4040" }[syncStatus];
   const hasFilters      = filterTiers.length + filterStyles.length + filterPrices.length > 0;
+  // Bias Google suggestions toward where you eat: the most recently updated entry with coordinates
+  const placesBias      = useMemo(() => {
+    const e = [...entries].filter(x => x.lat && x.lng).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
+    return e ? { lat: e.lat, lng: e.lng } : null;
+  }, [entries]);
 
   const activeCriteria = useMemo(() => getStyleCriteria(activeCuisine, cuisineConfig.styles?.[0] || "").criteria, [activeCuisine]);
 
@@ -1691,6 +1944,8 @@ export default function App() {
               <div style={{ fontSize:12, color:"var(--muted)", whiteSpace:"pre-line", lineHeight:1.8 }}>{selected.openingHours}</div>
             </div>
           )}
+
+          <GoogleInfo entry={selected} bias={placesBias} canLink={!viewOnly} onLink={pid => linkPlace(selected.id, pid)} />
         </div>
 
         {/* Visit history */}
@@ -1853,7 +2108,10 @@ export default function App() {
 
           <div style={secLbl}>Restaurant</div>
           <div style={{ display:"flex", flexDirection:"column", gap:10, marginBottom:16 }}>
-            <input className="pg-input" placeholder="Name *" value={form.name} onChange={e => setForm(f => ({ ...f, name:e.target.value }))} />
+            <PlaceNameInput placeholder="Name * (start typing for Google suggestions)" value={form.name} placeId={form.placeId} bias={placesBias}
+              onChange={v => setForm(f => ({ ...f, name:v }))}
+              onPick={r => setForm(f => ({ ...f, name:r.name, location:r.address || f.location, lat:null, lng:null, placeId:r.placeId }))}
+              onUnlink={() => setForm(f => ({ ...f, placeId:null }))} />
             <div style={{ position:"relative" }}>
               <input className="pg-input" placeholder="Location (used to pin on map)" value={form.location} onChange={e => setForm(f => ({ ...f, location:e.target.value, lat:null, lng:null }))} />
               <div style={{ position:"absolute", right:12, top:"50%", transform:"translateY(-50%)", fontSize:11, color:"var(--dimmer)" }}>📍</div>
@@ -1967,7 +2225,10 @@ export default function App() {
           <div style={{ marginBottom:20 }}><CuisineSwitcher active={migrateCuisine(wishForm.cuisine)} onChange={c => setWishForm(f => ({ ...f, cuisine:c }))} /></div>
           <div style={secLbl}>Place</div>
           <div style={{ display:"flex", flexDirection:"column", gap:10, marginBottom:16 }}>
-            <input className="pg-input" placeholder="Restaurant name *" value={wishForm.name} onChange={e => setWishForm(f => ({ ...f, name:e.target.value }))} />
+            <PlaceNameInput placeholder="Restaurant name * (start typing for Google suggestions)" value={wishForm.name} placeId={wishForm.placeId} bias={placesBias}
+              onChange={v => setWishForm(f => ({ ...f, name:v }))}
+              onPick={r => setWishForm(f => ({ ...f, name:r.name, location:r.address || f.location, lat:null, lng:null, placeId:r.placeId }))}
+              onUnlink={() => setWishForm(f => ({ ...f, placeId:null }))} />
             <div style={{ position:"relative" }}>
               <input className="pg-input" placeholder="Location (optional — pins on map)" value={wishForm.location} onChange={e => setWishForm(f => ({ ...f, location:e.target.value, lat:null, lng:null }))} />
               <div style={{ position:"absolute", right:12, top:"50%", transform:"translateY(-50%)", fontSize:11, color:"var(--dimmer)" }}>📍</div>
