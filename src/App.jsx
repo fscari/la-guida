@@ -1945,7 +1945,7 @@ export default function App() {
             </div>
           )}
 
-          <GoogleInfo entry={selected} bias={placesBias} canLink={!viewOnly} onLink={pid => linkPlace(selected.id, pid)} />
+          <GoogleInfo entry={selected} bias={placesBias} canLink={true} onLink={pid => linkPlace(selected.id, pid)} />
         </div>
 
         {/* Visit history */}
