@@ -1294,7 +1294,9 @@ export default function App() {
     const entry = { ...form, id: editingId || String(Date.now()), weightedScore: avgScore, lat, lng, cuisine, addedBy: existingEntry?.addedBy || userKey, updatedAt: Date.now(), ratings: updatedRatings, visits: editingId ? (existingEntry?.visits || []) : [firstVisit] };
     const next  = [...(editingId ? entries.map(e => e.id === editingId ? entry : e) : [...entries, entry])].sort((a, b) => b.weightedScore - a.weightedScore);
     setEntries(next); persist(next, syncId); setSaving(false);
-    setView(editingId ? "detail" : "list"); setEditingId(null); setForm(freshForm(activeCuisine, userInitials));
+    // If the entry moved to another cuisine, follow it so Back lands on the right list
+    if (cuisine !== activeCuisine) setActiveCuisine(cuisine);
+    setView(editingId ? "detail" : "list"); setEditingId(null); setForm(freshForm(cuisine, userInitials));
   }
 
   async function saveWishEntry() {
@@ -2075,20 +2077,30 @@ export default function App() {
         </div>
 
         <div style={{ padding:"16px 24px 0" }}>
-          {!editingId && !addingVisitTo && (
-            <>
-              <div style={secLbl}>Cuisine</div>
-              <div style={{ marginBottom:16 }}>
-                <CuisineSwitcher active={formCuisine} onChange={c => {
-                  const cfg    = CUISINE_CONFIGS[c];
-                  const style0 = cfg.styles[0];
-                  const { criteria: nc } = getStyleCriteria(c, style0);
-                  const scores = {}; nc.forEach(cr => { scores[cr.key] = 7; });
-                  setForm(f => ({ ...freshForm(c, userInitials, style0), name:f.name, location:f.location, notes:f.notes, photo:f.photo, priceRange:f.priceRange }));
-                }} />
-              </div>
-            </>
-          )}
+          {!addingVisitTo && (() => {
+            const origCuisine = editingId ? migrateCuisine(entries.find(e => e.id === editingId)?.cuisine) : null;
+            const moving      = editingId && origCuisine && origCuisine !== formCuisine;
+            return (
+              <>
+                <div style={secLbl}>Cuisine</div>
+                <div style={{ marginBottom: moving ? 8 : 16 }}>
+                  <CuisineSwitcher active={formCuisine} onChange={c => {
+                    if (c === formCuisine) return;
+                    // Keep everything you've entered; only style and scores follow the new cuisine
+                    const style0 = CUISINE_CONFIGS[c].styles[0];
+                    const { criteria: nc } = getStyleCriteria(c, style0);
+                    const scores = {}; nc.forEach(cr => { scores[cr.key] = 7; });
+                    setForm(f => ({ ...f, cuisine:c, style:style0, scores }));
+                  }} />
+                </div>
+                {moving && (
+                  <div style={{ fontSize:12, color:"var(--dimmer)", marginBottom:16, background:"rgba(196,98,45,0.06)", borderRadius:8, padding:"8px 12px" }}>
+                    Moving from {CUISINE_CONFIGS[origCuisine]?.label} to {CUISINE_CONFIGS[formCuisine]?.label}. {CUISINE_CONFIGS[formCuisine]?.label} uses different criteria, so the scores below are reset: rate it again before saving.
+                  </div>
+                )}
+              </>
+            );
+          })()}
 
           {!addingVisitTo && (
             <>
